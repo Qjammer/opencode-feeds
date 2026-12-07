@@ -3,7 +3,7 @@ import { mkdtemp, rm, utimes, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { pathToFileURL } from "node:url"
-import plugin, { parseCategories, parseDuration, parseEvery, parseFeed, wanted } from "./index.ts"
+import plugin, { parseCategories, parseDuration, parseEvery, parseFeed, parseMinEvery, wanted } from "./index.ts"
 
 // Parsing
 const rss = `<?xml version="1.0"?><rss version="2.0"><channel><title>Example &amp; Co</title><link>https://example.com</link>
@@ -43,7 +43,8 @@ assert.deepEqual(parseFeed(rssCategories).items[0].categories, ["Go", "a & b"])
 
 assert.equal(parseEvery("30m"), 30 * 60_000)
 assert.equal(parseEvery("1d2h"), 26 * 3600_000)
-assert.throws(() => parseEvery("1m"))
+assert.throws(() => parseEvery("1m"), /at least 5m/)
+assert.equal(parseEvery("1m", "1m"), 60_000)
 assert.throws(() => parseEvery("soon"))
 assert.equal(parseDuration("1m"), 60_000)
 assert.throws(() => parseDuration("0m"))
@@ -321,4 +322,24 @@ assert.equal(store.has("feed:feed_gone"), false)
 await call("feed_unsubscribe", { id: sub.id })
 assert.equal(store.size, 0)
 dispose2()
+
+// The minEvery option lowers the floor, and the tool descriptions show it.
+assert.ok(tools.get("feed_subscribe").description.includes("(default 30m, at least 5m)"))
+const fast = await plugin.setup({ ...ctx, options: { minEvery: "1m" } })
+assert.ok(tools.get("feed_subscribe").description.includes("(default 30m, at least 1m)"))
+assert.ok(tools.get("feed_update").input.properties.every.description.includes("at least 1m"))
+const quick = await call("feed_subscribe", { url: "https://example.com/feed", every: "1m" })
+assert.equal(quick.every, "1m")
+assert.equal((await call("feed_update", { id: quick.id, every: "2m" })).every, "2m")
+await call("feed_unsubscribe", { id: quick.id })
+fast()
+const slow = await plugin.setup({ ...ctx, options: { minEvery: "2h" } })
+assert.ok(tools.get("feed_subscribe").description.includes("(default 2h, at least 2h)"))
+await assert.rejects(call("feed_subscribe", { url: "https://example.com/feed", every: "1h" }), /at least 2h/)
+slow()
+await assert.rejects(plugin.setup({ ...ctx, options: { minEvery: "30s" } }), /Invalid duration/)
+await assert.rejects(plugin.setup({ ...ctx, options: { minEvery: 60 } }), /must be a duration/)
+assert.equal(parseMinEvery(undefined), "5m")
+assert.equal(parseMinEvery(" 1m "), "1m")
+assert.equal(store.size, 0)
 console.log("ok")

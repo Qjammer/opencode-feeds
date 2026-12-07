@@ -10,6 +10,8 @@
 // delivered.
 // A subscription with `expires` is removed once that time has passed, and its session gets a note about it without
 // being woken up.
+// The `minEvery` plugin option sets the shortest `every` allowed (default 5m, at least 1m, since the poller ticks once
+// a minute). Existing subscriptions keep their interval when it changes.
 // Local feed files (file URLs, absolute paths or paths under ~/) are read again only when their modification time
 // changes. A missing file is an empty feed, so a feed subscribed to before its file exists delivers everything in it.
 // Subscriptions are kept in plugin storage and survive restarts. Each delivery has a deterministic message ID, so
@@ -24,7 +26,8 @@ import { fileURLToPath, pathToFileURL } from "node:url"
 const TICK_MS = 60_000
 const FETCH_TIMEOUT_MS = 20_000
 const DEFAULT_EVERY = "30m"
-const MIN_EVERY_MS = 5 * 60_000
+/** The shortest `every` allowed, unless the `minEvery` plugin option says otherwise. */
+const DEFAULT_MIN_EVERY = "5m"
 const MAX_PER_SESSION = 50
 const MAX_ITEMS_PER_MESSAGE = 20
 const SUMMARY_CHARS = 300
@@ -175,10 +178,18 @@ export function parseDuration(value: string) {
   return ms
 }
 
-export function parseEvery(value: string) {
+export function parseEvery(value: string, minEvery = DEFAULT_MIN_EVERY) {
   const ms = parseDuration(value)
-  if (ms < MIN_EVERY_MS) throw new Error(`The interval must be at least ${MIN_EVERY_MS / 60_000}m.`)
+  if (ms < parseDuration(minEvery)) throw new Error(`The interval must be at least ${minEvery}.`)
   return ms
+}
+
+/** The `minEvery` plugin option, trimmed. Durations have no unit below minutes, so it is at least 1m, one tick. */
+export function parseMinEvery(value: unknown) {
+  if (value === undefined) return DEFAULT_MIN_EVERY
+  if (typeof value !== "string") throw new Error('The `minEvery` option must be a duration such as "1m".')
+  parseDuration(value)
+  return value.trim()
 }
 
 // ---- Filters ----
@@ -334,7 +345,7 @@ function remember(current: Item[], seen: string[]) {
 async function save(ctx: any, id: string, changes: Partial<Feed>, now: number) {
   const current = (await ctx.storage.get(key(id))) as Feed | undefined
   if (!current) return
-  const updated: Feed = { ...current, ...changes, next: now + parseEvery(current.every) }
+  const updated: Feed = { ...current, ...changes, next: now + parseDuration(current.every) }
   if (!changes.error) delete updated.error
   await ctx.storage.set(key(id), updated)
 }
@@ -431,8 +442,8 @@ async function tick() {
 const json = (value: unknown) => ({ content: JSON.stringify(value, null, 2) })
 
 /** The input properties shared by `feed_subscribe` and `feed_update`. */
-const SETTINGS = {
-  every: { type: "string", description: `How often to check, e.g. "15m", "2h", "1d". Default: ${DEFAULT_EVERY}.` },
+const settings = (minEvery: string, defaultEvery: string) => ({
+  every: { type: "string", description: `How often to check, e.g. "15m", "2h", "1d"; at least ${minEvery}. Default: ${defaultEvery}.` },
   title: { type: "string", description: "The subscription's title, shown with each delivery." },
   include: { type: "string", description: "Only deliver items whose title matches this regular expression (case-insensitive)." },
   exclude: { type: "string", description: "Don't deliver items whose title matches this regular expression (case-insensitive)." },
@@ -445,21 +456,24 @@ const SETTINGS = {
     type: "string",
     description: "Remove the subscription after this long from now, e.g. \"3d\" or \"12h\". The session then gets a note that it expired, without being woken up. Default: never.",
   },
-}
+})
 
 export default {
   id: "feeds",
   async setup(ctx: any) {
+    const minEvery = parseMinEvery(ctx.options?.minEvery)
+    const defaultEvery = parseDuration(minEvery) > parseDuration(DEFAULT_EVERY) ? minEvery : DEFAULT_EVERY
     await ctx.tool.transform((editor: any) => {
       editor.add({
         name: "feed_subscribe",
         description:
-          "Subscribe this session to an RSS or Atom feed. The feed is checked every `every` (default 30m, at least 5m); items published after subscribing are delivered as one message per check that wakes the session up, even if it is idle. Items already in the feed are not delivered; the result lists the latest few that pass the filters. `title` is shown with each delivery. `include` and `exclude` are case-insensitive regular expressions matched against item titles, e.g. exclude `nightly|beta|rc` to skip pre-releases. `categories` filters by the items' category terms, e.g. [[\"comment\", \"!own\"], [\"commit\"]] for comments that aren't your own, and commits. `expires` removes the subscription after a while, e.g. \"3d\" for a pull request's feed. Subscriptions survive restarts.",
+          `Subscribe this session to an RSS or Atom feed. The feed is checked every \`every\` (default ${defaultEvery}, at least ${minEvery}); ` +
+          "items published after subscribing are delivered as one message per check that wakes the session up, even if it is idle. Items already in the feed are not delivered; the result lists the latest few that pass the filters. `title` is shown with each delivery. `include` and `exclude` are case-insensitive regular expressions matched against item titles, e.g. exclude `nightly|beta|rc` to skip pre-releases. `categories` filters by the items' category terms, e.g. [[\"comment\", \"!own\"], [\"commit\"]] for comments that aren't your own, and commits. `expires` removes the subscription after a while, e.g. \"3d\" for a pull request's feed. Subscriptions survive restarts.",
         input: {
           type: "object",
           properties: {
             url: { type: "string", description: "The feed's URL (http, https or file), or the path of a local feed file: absolute or under ~/ (the server's home). A missing file is an empty feed until it is created." },
-            ...SETTINGS,
+            ...settings(minEvery, defaultEvery),
           },
           required: ["url"],
           additionalProperties: false,
@@ -470,8 +484,8 @@ export default {
           if (url.startsWith("~/")) url = join(homedir(), url.slice(2))
           if (url.startsWith("/")) url = pathToFileURL(url).href
           if (!/^(https?|file):\/\//i.test(url)) throw new Error("`url` must be an http, https or file URL, an absolute path or a path under ~/.")
-          const every = (input.every ?? DEFAULT_EVERY).trim()
-          const interval = parseEvery(every)
+          const every = (input.every ?? defaultEvery).trim()
+          const interval = parseEvery(every, minEvery)
           const include = input.include?.trim() || undefined
           const exclude = input.exclude?.trim() || undefined
           if (include) parsePattern("include", include)
@@ -540,7 +554,7 @@ export default {
           "Change a feed subscription's `every`, `title`, `include`, `exclude`, `categories` or `expires` (see feed_subscribe), keeping track of the items already seen, so none are skipped or delivered twice. Omitted fields are unchanged; an empty `title`, `include`, `exclude` or `expires`, or an empty `categories` list, removes it. A new `expires` counts from now. The changes apply from the next check, which a new `every` reschedules to one interval from now.",
         input: {
           type: "object",
-          properties: { id: { type: "string", description: "The subscription's ID (feed_...)." }, ...SETTINGS },
+          properties: { id: { type: "string", description: "The subscription's ID (feed_...)." }, ...settings(minEvery, defaultEvery) },
           required: ["id"],
           additionalProperties: false,
         },
@@ -551,7 +565,7 @@ export default {
           const updated: Feed = { ...feed }
           if (input.every !== undefined) {
             updated.every = input.every.trim()
-            updated.next = Date.now() + parseEvery(updated.every)
+            updated.next = Date.now() + parseEvery(updated.every, minEvery)
           }
           if (input.title !== undefined) updated.title = input.title.trim() || undefined
           if (input.include !== undefined) updated.include = input.include.trim() || undefined
