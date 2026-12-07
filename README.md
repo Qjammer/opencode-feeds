@@ -23,8 +23,10 @@ watch release feeds, security advisories or anything else that publishes a feed.
   everything that isn't. Every filter must pass, and each delivered item shows its categories.
 - `expires` removes the subscription after a while: a duration from now, like `every` (e.g. `3d`, `12h`), also
   counted from now when set by `feed_update`. Useful for feeds that stop mattering, such as a pull request's. Once it
-  has passed, the subscription is removed within a minute, and its session gets a note that it expired, without
+  passes, the subscription is removed, and its session gets a note that it expired, without
   being woken up. Without `expires`, a subscription lasts until it is removed or its session is deleted.
+- Each feed is checked when it is due, not on a fixed tick: the poller sleeps until the earliest check or expiry.
+  A failed delivery is retried a minute later.
 - Feeds are fetched with conditional requests (`ETag`, `Last-Modified`). A failed fetch is recorded and shown by
   `feed_list` until a later fetch succeeds.
 - Local feed files are read with the OpenCode server's permissions, and read again only when their modification time
@@ -59,7 +61,7 @@ curl -fsSL https://github.com/Qjammer/opencode-feeds/releases/download/v<version
 
 | Option | What it does |
 | ------ | ------------ |
-| `minEvery` | The shortest `every` a subscription may ask for. Default `5m`, at least `1m` (the poller checks once a minute). Lower it for feeds that are cheap to poll, such as local ones; the tool descriptions show the value, so the model knows what it may ask for. If it is longer than `30m`, it is also the default `every`. Existing subscriptions keep their interval when it changes |
+| `minEvery` | The shortest `every` a subscription may ask for. Default `5m`, at least `1m`, the smallest duration. Lower it for feeds that are cheap to poll, such as local ones; the tool descriptions show the value, so the model knows what it may ask for. If it is longer than `30m`, it is also the default `every`. Existing subscriptions keep their interval when it changes |
 
 Plugin options go in an object entry of the `plugins` array:
 

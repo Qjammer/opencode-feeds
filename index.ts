@@ -10,8 +10,10 @@
 // delivered.
 // A subscription with `expires` is removed once that time has passed, and its session gets a note about it without
 // being woken up.
-// The `minEvery` plugin option sets the shortest `every` allowed (default 5m, at least 1m, since the poller ticks once
-// a minute). Existing subscriptions keep their interval when it changes.
+// The `minEvery` plugin option sets the shortest `every` allowed (default 5m, at least 1m, the smallest duration).
+// Existing subscriptions keep their interval when it changes.
+// The poller sleeps until the earliest check or expiry among all subscriptions, and the tools wake it to look again
+// whenever they change one.
 // Local feed files (file URLs, absolute paths or paths under ~/) are read again only when their modification time
 // changes. A missing file is an empty feed, so a feed subscribed to before its file exists delivers everything in it.
 // Subscriptions are kept in plugin storage and survive restarts. Each delivery has a deterministic message ID, so
@@ -23,7 +25,12 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
-const TICK_MS = 60_000
+/** How long a failed delivery or expiry note waits before it is tried again. */
+const RETRY_MS = 60_000
+/** The longest the poller sleeps before looking again; setTimeout can't wait more than about 24.8 days. */
+const MAX_WAIT_MS = 86_400_000
+/** The shortest the poller sleeps, so it can't spin. */
+const MIN_WAIT_MS = 1_000
 const FETCH_TIMEOUT_MS = 20_000
 const DEFAULT_EVERY = "30m"
 /** The shortest `every` allowed, unless the `minEvery` plugin option says otherwise. */
@@ -184,7 +191,7 @@ export function parseEvery(value: string, minEvery = DEFAULT_MIN_EVERY) {
   return ms
 }
 
-/** The `minEvery` plugin option, trimmed. Durations have no unit below minutes, so it is at least 1m, one tick. */
+/** The `minEvery` plugin option, trimmed. Durations have no unit below minutes, so it is at least 1m. */
 export function parseMinEvery(value: unknown) {
   if (value === undefined) return DEFAULT_MIN_EVERY
   if (typeof value !== "string") throw new Error('The `minEvery` option must be a duration such as "1m".')
@@ -235,11 +242,16 @@ const data = (value: any) => value?.data ?? value
 const key = (id: string) => `feed:${id}`
 
 // opencode loads the plugin once per active location, and every instance sees the same storage. The poller lives
-// on globalThis so the server process runs a single one, through whichever instance is still loaded.
-const shared = ((globalThis as any).__feedsShared ??= { ctxs: new Set<any>(), timer: undefined, ticking: false }) as {
+// on globalThis so the server process runs a single one, through whichever instance is still loaded. Its timer calls
+// `shared.tick`, which every setup replaces, so a reloaded plugin's timer runs the new code rather than the old module's.
+// `shared.due` holds when each subscription is next due, so the poller finds the earliest without reading storage. It
+// is loaded from storage on setup, and every write of a subscription goes through put() or drop() to keep it in step.
+const shared = ((globalThis as any).__feedsShared ??= { ctxs: new Set<any>(), timer: undefined, ticking: false, due: new Map() }) as {
   ctxs: Set<any>
-  timer: ReturnType<typeof setInterval> | undefined
+  timer: ReturnType<typeof setTimeout> | undefined
   ticking: boolean
+  tick?: () => Promise<void>
+  due: Map<string, number>
 }
 
 function live() {
@@ -347,7 +359,14 @@ async function save(ctx: any, id: string, changes: Partial<Feed>, now: number) {
   if (!current) return
   const updated: Feed = { ...current, ...changes, next: now + parseDuration(current.every) }
   if (!changes.error) delete updated.error
-  await ctx.storage.set(key(id), updated)
+  await put(ctx, updated)
+}
+
+/** Tries a subscription's check or expiry again RETRY_MS from now, keeping everything else. */
+async function retry(ctx: any, id: string, field: "next" | "expires", now: number) {
+  const current = (await ctx.storage.get(key(id))) as Feed | undefined
+  if (!current) return
+  await put(ctx, { ...current, [field]: now + RETRY_MS })
 }
 
 async function poll(ctx: any, feed: Feed, now: number) {
@@ -381,10 +400,11 @@ async function poll(ctx: any, feed: Feed, now: number) {
       } catch (error) {
         if (await sessionExists(ctx, feed.sessionID)) {
           console.error("[feeds] delivery failed, retrying", feed.id, error)
+          await retry(ctx, feed.id, "next", now)
           return
         }
         console.error("[feeds] session gone, dropping", feed.id)
-        await ctx.storage.remove(key(feed.id))
+        await drop(ctx, feed.id)
         return
       }
     }
@@ -396,9 +416,7 @@ async function poll(ctx: any, feed: Feed, now: number) {
 }
 
 /** Removes an expired subscription and tells its session, without waking it up. */
-async function expire(ctx: any, id: string, now: number) {
-  const feed = (await ctx.storage.get(key(id))) as Feed | undefined
-  if (!feed?.expires || feed.expires > now) return
+async function expire(ctx: any, feed: Feed, now: number) {
   const name = feed.feedTitle ? `"${feed.feedTitle}"` : feed.url
   const lines = [`[Feed ${feed.id}] Subscription to ${name} (${feed.url}) expired`, ""]
   if (feed.title) lines.push(`Subscription title: ${feed.title}`, "")
@@ -416,27 +434,65 @@ async function expire(ctx: any, id: string, now: number) {
   } catch (error) {
     if (await sessionExists(ctx, feed.sessionID)) {
       console.error("[feeds] expiry notice failed, retrying", feed.id, error)
+      await retry(ctx, feed.id, "expires", now)
       return
     }
   }
-  await ctx.storage.remove(key(feed.id))
+  await drop(ctx, feed.id)
 }
 
+/** When a subscription is next due: its next check, or its expiry if that comes first. */
+const dueAt = (feed: Feed) => (feed.expires ? Math.min(feed.next, feed.expires) : feed.next)
+
+/** Stores a subscription and its due time, and wakes the poller in time for it. */
+async function put(ctx: any, feed: Feed) {
+  await ctx.storage.set(key(feed.id), feed)
+  shared.due.set(feed.id, dueAt(feed))
+  schedule()
+}
+
+async function drop(ctx: any, id: string) {
+  await ctx.storage.remove(key(id))
+  shared.due.delete(id)
+}
+
+/** Polls or expires the subscriptions that are due, then sleeps until the next one is. */
 async function tick() {
-  if (shared.ticking || shared.ctxs.size === 0) return
+  if (shared.ctxs.size === 0) return
+  // A tick still running, maybe an older version's after a reload, is waited for rather than overlapped.
+  if (shared.ticking) return void (shared.timer = setTimeout(() => void shared.tick?.(), MIN_WAIT_MS))
   shared.ticking = true
   try {
     const ctx = live()
     const now = Date.now()
-    for (const feed of await all(ctx)) {
-      if (feed.expires && feed.expires <= now) await expire(ctx, feed.id, now)
-      else if (feed.next <= now) await poll(ctx, feed, now)
+    const due = [...shared.due].filter(([, at]) => at <= now).map(([id]) => id)
+    for (const id of due) {
+      try {
+        const feed = (await ctx.storage.get(key(id))) as Feed | undefined
+        if (!feed) shared.due.delete(id)
+        else if (feed.expires && feed.expires <= now) await expire(ctx, feed, now)
+        else if (feed.next <= now) await poll(ctx, feed, now)
+        else shared.due.set(id, dueAt(feed))
+      } catch (error) {
+        console.error("[feeds] check failed, retrying", id, error)
+        shared.due.set(id, now + RETRY_MS)
+      }
     }
   } catch (error) {
     console.error("[feeds] tick failed", error)
   } finally {
     shared.ticking = false
   }
+  schedule()
+}
+
+/** Sets the poller's timer for the earliest due subscription. A tick in progress does this itself when it ends. */
+function schedule() {
+  if (shared.ticking || shared.ctxs.size === 0) return
+  let earliest = Infinity
+  for (const at of shared.due.values()) if (at < earliest) earliest = at
+  clearTimeout(shared.timer)
+  shared.timer = setTimeout(() => void shared.tick?.(), Math.min(Math.max(earliest - Date.now(), MIN_WAIT_MS), MAX_WAIT_MS))
 }
 
 const json = (value: unknown) => ({ content: JSON.stringify(value, null, 2) })
@@ -519,7 +575,7 @@ export default {
             ...(result.modified ? { modified: result.modified } : {}),
             created: now,
           }
-          await ctx.storage.set(key(feed.id), feed)
+          await put(ctx, feed)
           return json({
             ...describe(feed),
             items: result.items.length,
@@ -577,7 +633,7 @@ export default {
           for (const field of ["title", "include", "exclude", "categories", "expires"] as const) {
             if (updated[field] === undefined) delete updated[field]
           }
-          await ctx.storage.set(key(feed.id), updated)
+          await put(ctx, updated)
           return json(describe(updated))
         },
       })
@@ -594,7 +650,7 @@ export default {
         async execute(input: any) {
           const feed = (await ctx.storage.get(key(input.id))) as Feed | undefined
           if (!feed) throw new Error(`No feed subscription ${input.id}.`)
-          await ctx.storage.remove(key(input.id))
+          await drop(ctx, input.id)
           return json({ unsubscribed: describe(feed) })
         },
       })
@@ -606,7 +662,7 @@ export default {
         for await (const event of ctx.event.subscribe({ signal: events.signal }) as AsyncIterable<any>) {
           if (event?.type !== "session.deleted" || !event.data?.sessionID) continue
           for (const feed of await all(ctx)) {
-            if (feed.sessionID === event.data.sessionID) await ctx.storage.remove(key(feed.id))
+            if (feed.sessionID === event.data.sessionID) await drop(ctx, feed.id)
           }
         }
       } catch (error) {
@@ -614,17 +670,17 @@ export default {
       }
     })()
 
+    shared.due = new Map((await all(ctx)).map((feed) => [feed.id, dueAt(feed)]))
+    shared.tick = tick
     shared.ctxs.add(ctx)
-    // Restarted on every setup, so a reloaded plugin's timer runs the new code rather than the old module's.
-    clearInterval(shared.timer)
-    shared.timer = setInterval(() => void tick(), TICK_MS)
+    clearTimeout(shared.timer)
     void tick()
 
     return () => {
       events.abort()
       shared.ctxs.delete(ctx)
       if (shared.ctxs.size === 0 && shared.timer) {
-        clearInterval(shared.timer)
+        clearTimeout(shared.timer)
         shared.timer = undefined
       }
     }
