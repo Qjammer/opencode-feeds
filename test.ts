@@ -319,6 +319,17 @@ store.set("feed:feed_gone", { ...(store.get(`feed:${sub.id}`) as any), id: "feed
 await due()
 assert.equal(store.has("feed:feed_gone"), false)
 
+// The poller wakes when a subscription is due, not on a fixed tick.
+store.set(`feed:${sub.id}`, { ...(store.get(`feed:${sub.id}`) as any), next: Date.now() + 300 })
+dispose2()
+dispose2 = await plugin.setup(ctx)
+lastHeaders = {}
+await new Promise((resolve) => setTimeout(resolve, 100))
+assert.deepEqual(lastHeaders, {})
+await new Promise((resolve) => setTimeout(resolve, 1100))
+assert.ok(lastHeaders["if-none-match"])
+assert.ok(Math.abs((store.get(`feed:${sub.id}`) as any).next - (Date.now() + 30 * 60_000)) < 5000)
+
 await call("feed_unsubscribe", { id: sub.id })
 assert.equal(store.size, 0)
 dispose2()
