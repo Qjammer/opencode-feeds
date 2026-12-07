@@ -8,7 +8,7 @@ watch release feeds, security advisories or anything else that publishes a feed.
 
 | Tool | What it does |
 | ---- | ------------ |
-| `feed_subscribe` | Subscribes the current session to a feed: `url` (http, https or file URL, or the path of a local file: absolute or under `~/`), `every` (default `30m`, at least `5m` unless [`minEvery`](#options) says otherwise; e.g. `15m`, `2h`, `1d`), optional `title` shown with each delivery, optional `include` / `exclude` and `categories` filters, and an optional `expires` |
+| `feed_subscribe` | Subscribes the current session to a feed: `url` (http, https or file URL, or the path of a local file: absolute or under `~/`), `every` (default `30m`, at least `5m` unless [`minEvery`](#options) says otherwise; e.g. `15m`, `2h`, `1d`, `1m30s`), optional `title` shown with each delivery, optional `include` / `exclude` and `categories` filters, and an optional `expires` |
 | `feed_list` | Lists the session's subscriptions (or every session's, with `all`), with the next check, the expiry and the last fetch error, if any |
 | `feed_update` | Changes a subscription's `every`, `title`, `include`, `exclude`, `categories` or `expires` by its ID, keeping its seen items. Omitted fields are unchanged; an empty `title`, `include`, `exclude` or `expires`, or an empty `categories` list, removes it |
 | `feed_unsubscribe` | Removes a subscription by its ID (`feed_...`) |
@@ -26,7 +26,8 @@ watch release feeds, security advisories or anything else that publishes a feed.
   passes, the subscription is removed, and its session gets a note that it expired, without
   being woken up. Without `expires`, a subscription lasts until it is removed or its session is deleted.
 - Each feed is checked when it is due, not on a fixed tick: the poller sleeps until the earliest check or expiry.
-  A failed delivery is retried a minute later.
+  Due feeds are checked in parallel, so a slow one doesn't hold up the others. A failed delivery is retried a
+  minute later.
 - Feeds are fetched with conditional requests (`ETag`, `Last-Modified`). A failed fetch is recorded and shown by
   `feed_list` until a later fetch succeeds.
 - Local feed files are read with the OpenCode server's permissions, and read again only when their modification time
@@ -61,7 +62,7 @@ curl -fsSL https://github.com/Qjammer/opencode-feeds/releases/download/v<version
 
 | Option | What it does |
 | ------ | ------------ |
-| `minEvery` | The shortest `every` a subscription may ask for. Default `5m`, at least `1m`, the smallest duration. Lower it for feeds that are cheap to poll, such as local ones; the tool descriptions show the value, so the model knows what it may ask for. If it is longer than `30m`, it is also the default `every`. Existing subscriptions keep their interval when it changes |
+| `minEvery` | The shortest `every` a subscription may ask for. Default `5m`, at least `5s`. Lower it for feeds that are cheap to poll, such as local ones; the tool descriptions show the value, so the model knows what it may ask for. If it is longer than `30m`, it is also the default `every`. Existing subscriptions keep their interval when it changes |
 
 Plugin options go in an object entry of the `plugins` array:
 
