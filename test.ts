@@ -47,6 +47,7 @@ assert.throws(() => parseEvery("1m"), /at least 5m/)
 assert.equal(parseEvery("1m", "1m"), 60_000)
 assert.throws(() => parseEvery("soon"))
 assert.equal(parseDuration("1m"), 60_000)
+assert.equal(parseDuration("1m 30s"), 90_000)
 assert.throws(() => parseDuration("0m"))
 
 assert.equal(wanted({}, { key: "a", title: "v1.0-beta", categories: [] }), true)
@@ -330,25 +331,53 @@ await new Promise((resolve) => setTimeout(resolve, 1100))
 assert.ok(lastHeaders["if-none-match"])
 assert.ok(Math.abs((store.get(`feed:${sub.id}`) as any).next - (Date.now() + 30 * 60_000)) < 5000)
 
+// A slow feed doesn't hold up the others, and isn't checked again while its check runs.
+const slowFeed = await call("feed_subscribe", { url: "https://slow.example.com/feed" })
+// Stored after the slow feed, so a poller that checks one at a time would reach it last.
+const fastEntry = store.get(`feed:${sub.id}`)
+store.delete(`feed:${sub.id}`)
+store.set(`feed:${sub.id}`, fastEntry)
+let slowFetches = 0
+let releaseSlow!: () => void
+const slowGate = new Promise<void>((resolve) => (releaseSlow = resolve))
+globalThis.fetch = (async (url: string, init: any) => {
+  if (url.includes("slow")) {
+    slowFetches++
+    await slowGate
+  }
+  return okFetch(url, init)
+}) as any
+await due()
+assert.ok((store.get(`feed:${sub.id}`) as any).next > Date.now())
+assert.ok((store.get(`feed:${slowFeed.id}`) as any).next < Date.now())
+await new Promise((resolve) => setTimeout(resolve, 1100))
+assert.equal(slowFetches, 1)
+releaseSlow()
+await new Promise((resolve) => setTimeout(resolve, 50))
+globalThis.fetch = okFetch
+assert.ok((store.get(`feed:${slowFeed.id}`) as any).next > Date.now())
+await call("feed_unsubscribe", { id: slowFeed.id })
+
 await call("feed_unsubscribe", { id: sub.id })
 assert.equal(store.size, 0)
 dispose2()
 
 // The minEvery option lowers the floor, and the tool descriptions show it.
 assert.ok(tools.get("feed_subscribe").description.includes("(default 30m, at least 5m)"))
-const fast = await plugin.setup({ ...ctx, options: { minEvery: "1m" } })
-assert.ok(tools.get("feed_subscribe").description.includes("(default 30m, at least 1m)"))
-assert.ok(tools.get("feed_update").input.properties.every.description.includes("at least 1m"))
-const quick = await call("feed_subscribe", { url: "https://example.com/feed", every: "1m" })
-assert.equal(quick.every, "1m")
-assert.equal((await call("feed_update", { id: quick.id, every: "2m" })).every, "2m")
+const fast = await plugin.setup({ ...ctx, options: { minEvery: "5s" } })
+assert.ok(tools.get("feed_subscribe").description.includes("(default 30m, at least 5s)"))
+assert.ok(tools.get("feed_update").input.properties.every.description.includes("at least 5s"))
+const quick = await call("feed_subscribe", { url: "https://example.com/feed", every: "5s" })
+assert.equal(quick.every, "5s")
+assert.equal((await call("feed_update", { id: quick.id, every: "1m30s" })).every, "1m30s")
 await call("feed_unsubscribe", { id: quick.id })
 fast()
 const slow = await plugin.setup({ ...ctx, options: { minEvery: "2h" } })
 assert.ok(tools.get("feed_subscribe").description.includes("(default 2h, at least 2h)"))
 await assert.rejects(call("feed_subscribe", { url: "https://example.com/feed", every: "1h" }), /at least 2h/)
 slow()
-await assert.rejects(plugin.setup({ ...ctx, options: { minEvery: "30s" } }), /Invalid duration/)
+await assert.rejects(plugin.setup({ ...ctx, options: { minEvery: "4s" } }), /at least 5s/)
+await assert.rejects(plugin.setup({ ...ctx, options: { minEvery: "5ms" } }), /Invalid duration/)
 await assert.rejects(plugin.setup({ ...ctx, options: { minEvery: 60 } }), /must be a duration/)
 assert.equal(parseMinEvery(undefined), "5m")
 assert.equal(parseMinEvery(" 1m "), "1m")

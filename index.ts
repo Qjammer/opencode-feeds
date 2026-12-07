@@ -10,10 +10,11 @@
 // delivered.
 // A subscription with `expires` is removed once that time has passed, and its session gets a note about it without
 // being woken up.
-// The `minEvery` plugin option sets the shortest `every` allowed (default 5m, at least 1m, the smallest duration).
-// Existing subscriptions keep their interval when it changes.
+// The `minEvery` plugin option sets the shortest `every` allowed (default 5m, at least 5s). Existing subscriptions keep
+// their interval when it changes.
 // The poller sleeps until the earliest check or expiry among all subscriptions, and the tools wake it to look again
-// whenever they change one.
+// whenever they change one. Due subscriptions are checked in parallel, so a slow feed doesn't hold up the others; one
+// whose check is still running is skipped until it finishes.
 // Local feed files (file URLs, absolute paths or paths under ~/) are read again only when their modification time
 // changes. A missing file is an empty feed, so a feed subscribed to before its file exists delivers everything in it.
 // Subscriptions are kept in plugin storage and survive restarts. Each delivery has a deterministic message ID, so
@@ -35,6 +36,8 @@ const FETCH_TIMEOUT_MS = 20_000
 const DEFAULT_EVERY = "30m"
 /** The shortest `every` allowed, unless the `minEvery` plugin option says otherwise. */
 const DEFAULT_MIN_EVERY = "5m"
+/** The lowest the `minEvery` option may go. */
+const FLOOR_MS = 5_000
 const MAX_PER_SESSION = 50
 const MAX_ITEMS_PER_MESSAGE = 20
 const SUMMARY_CHARS = 300
@@ -174,13 +177,13 @@ export function parseFeed(xml: string) {
 
 // ---- Durations ----
 
-const UNITS: Record<string, number> = { m: 60_000, h: 3_600_000, d: 86_400_000 }
+const UNITS: Record<string, number> = { s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 }
 
 export function parseDuration(value: string) {
   const compact = value.replace(/\s+/g, "")
-  if (!/^(\d+[mhd])+$/.test(compact)) throw new Error(`Invalid duration "${value}": use e.g. "30m", "2h" or "1d".`)
+  if (!/^(\d+[smhd])+$/.test(compact)) throw new Error(`Invalid duration "${value}": use e.g. "30s", "30m", "2h" or "1d".`)
   let ms = 0
-  for (const [, amount, unit] of compact.matchAll(/(\d+)([mhd])/g)) ms += Number(amount) * UNITS[unit]
+  for (const [, amount, unit] of compact.matchAll(/(\d+)([smhd])/g)) ms += Number(amount) * UNITS[unit]
   if (ms === 0) throw new Error(`Invalid duration "${value}": it must be longer than 0.`)
   return ms
 }
@@ -191,11 +194,11 @@ export function parseEvery(value: string, minEvery = DEFAULT_MIN_EVERY) {
   return ms
 }
 
-/** The `minEvery` plugin option, trimmed. Durations have no unit below minutes, so it is at least 1m. */
+/** The `minEvery` plugin option, trimmed. */
 export function parseMinEvery(value: unknown) {
   if (value === undefined) return DEFAULT_MIN_EVERY
   if (typeof value !== "string") throw new Error('The `minEvery` option must be a duration such as "1m".')
-  parseDuration(value)
+  if (parseDuration(value) < FLOOR_MS) throw new Error(`The \`minEvery\` option must be at least ${FLOOR_MS / 1000}s.`)
   return value.trim()
 }
 
@@ -246,12 +249,13 @@ const key = (id: string) => `feed:${id}`
 // `shared.tick`, which every setup replaces, so a reloaded plugin's timer runs the new code rather than the old module's.
 // `shared.due` holds when each subscription is next due, so the poller finds the earliest without reading storage. It
 // is loaded from storage on setup, and every write of a subscription goes through put() or drop() to keep it in step.
-const shared = ((globalThis as any).__feedsShared ??= { ctxs: new Set<any>(), timer: undefined, ticking: false, due: new Map() }) as {
+const shared = ((globalThis as any).__feedsShared ??= { ctxs: new Set<any>(), timer: undefined }) as {
   ctxs: Set<any>
   timer: ReturnType<typeof setTimeout> | undefined
-  ticking: boolean
-  tick?: () => Promise<void>
+  tick?: () => void
   due: Map<string, number>
+  /** The subscriptions whose check is running. */
+  running: Set<string>
 }
 
 function live() {
@@ -456,41 +460,38 @@ async function drop(ctx: any, id: string) {
   shared.due.delete(id)
 }
 
-/** Polls or expires the subscriptions that are due, then sleeps until the next one is. */
-async function tick() {
+/** Starts a check of every due subscription that isn't being checked already, then sleeps until the next one is due. */
+function tick() {
   if (shared.ctxs.size === 0) return
-  // A tick still running, maybe an older version's after a reload, is waited for rather than overlapped.
-  if (shared.ticking) return void (shared.timer = setTimeout(() => void shared.tick?.(), MIN_WAIT_MS))
-  shared.ticking = true
-  try {
-    const ctx = live()
-    const now = Date.now()
-    const due = [...shared.due].filter(([, at]) => at <= now).map(([id]) => id)
-    for (const id of due) {
-      try {
-        const feed = (await ctx.storage.get(key(id))) as Feed | undefined
-        if (!feed) shared.due.delete(id)
-        else if (feed.expires && feed.expires <= now) await expire(ctx, feed, now)
-        else if (feed.next <= now) await poll(ctx, feed, now)
-        else shared.due.set(id, dueAt(feed))
-      } catch (error) {
-        console.error("[feeds] check failed, retrying", id, error)
-        shared.due.set(id, now + RETRY_MS)
-      }
-    }
-  } catch (error) {
-    console.error("[feeds] tick failed", error)
-  } finally {
-    shared.ticking = false
-  }
+  const now = Date.now()
+  for (const [id, at] of shared.due) if (at <= now && !shared.running.has(id)) void check(id, now)
   schedule()
 }
 
-/** Sets the poller's timer for the earliest due subscription. A tick in progress does this itself when it ends. */
+/** Polls or expires a due subscription. */
+async function check(id: string, now: number) {
+  shared.running.add(id)
+  try {
+    const ctx = live()
+    const feed = (await ctx.storage.get(key(id))) as Feed | undefined
+    if (!feed) shared.due.delete(id)
+    else if (feed.expires && feed.expires <= now) await expire(ctx, feed, now)
+    else if (feed.next <= now) await poll(ctx, feed, now)
+    else shared.due.set(id, dueAt(feed))
+  } catch (error) {
+    console.error("[feeds] check failed, retrying", id, error)
+    shared.due.set(id, now + RETRY_MS)
+  } finally {
+    shared.running.delete(id)
+    schedule()
+  }
+}
+
+/** Sets the poller's timer for the earliest due subscription that isn't being checked. */
 function schedule() {
-  if (shared.ticking || shared.ctxs.size === 0) return
+  if (shared.ctxs.size === 0) return
   let earliest = Infinity
-  for (const at of shared.due.values()) if (at < earliest) earliest = at
+  for (const [id, at] of shared.due) if (at < earliest && !shared.running.has(id)) earliest = at
   clearTimeout(shared.timer)
   shared.timer = setTimeout(() => void shared.tick?.(), Math.min(Math.max(earliest - Date.now(), MIN_WAIT_MS), MAX_WAIT_MS))
 }
@@ -671,10 +672,11 @@ export default {
     })()
 
     shared.due = new Map((await all(ctx)).map((feed) => [feed.id, dueAt(feed)]))
+    shared.running ??= new Set()
     shared.tick = tick
     shared.ctxs.add(ctx)
     clearTimeout(shared.timer)
-    void tick()
+    tick()
 
     return () => {
       events.abort()
