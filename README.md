@@ -1,8 +1,7 @@
 # opencode-feeds
 
-RSS and Atom subscriptions for [OpenCode](https://opencode.ai) sessions. A session subscribes to a feed, and new items
-are delivered to it as one message per check, which wakes the session up even when it is idle. Useful for agents that
-watch release feeds, security advisories or anything else that publishes a feed.
+RSS, Atom and IMAP subscriptions for [OpenCode](https://opencode.ai) sessions. New feed items and mail wake the
+subscribed session, even when it is idle.
 
 ## Tools
 
@@ -40,8 +39,8 @@ watch release feeds, security advisories or anything else that publishes a feed.
 
 ## Installation
 
-The plugin is a single TypeScript file with no dependencies. It uses the OpenCode 2.x plugin API and has been tested
-with OpenCode 2.3.0.
+The plugin uses the OpenCode 2.x plugin API. Release archives bundle the IMAP client and its dependencies. If you
+install from a clone, run `npm ci --ignore-scripts` in the repository first.
 
 Unpack a [release](https://github.com/Qjammer/opencode-feeds/releases) (or clone the repository) and add its absolute
 path to the `plugins` array of your OpenCode config:
@@ -73,6 +72,35 @@ Plugin options go in an object entry of the `plugins` array:
 ```
 
 With an invalid option the plugin fails to load, and OpenCode lists it as failed with the error.
+
+## IMAP
+
+Set `OPENCODE_FEEDS_IMAP_ACCOUNTS` in the **OpenCode server's environment** to a JSON object mapping aliases to
+mailboxes. An alias can contain lowercase letters, digits, underscores and hyphens. For example:
+
+```json
+{
+  "alerts": {
+    "host": "imap.example.com",
+    "user": "alerts@example.com",
+    "passwordEnv": "FEEDS_ALERTS_IMAP_PASSWORD",
+    "folder": "INBOX"
+  }
+}
+```
+
+Supply the password separately in the environment variable named by `passwordEnv`. The default port is `993`
+(optional `port`), and the default folder is `INBOX`. The server must offer IMAP over TLS with a trusted certificate.
+Every session on this OpenCode server can subscribe to a configured alias. Use a dedicated mailbox on a trusted
+server, and remember that sender, subject and date will be stored in the subscribing session's history.
+
+Use `imap_subscribe` with `{ "account": "alerts", "every": "5m" }`. Use `imap_list`, `imap_update`, and
+`imap_unsubscribe` to manage the current session's subscriptions. The alias determines the folder. Existing mail
+is skipped on subscribe. New mail is delivered oldest first
+in UID order, one notification per message, up to 20 per check. Checks read envelope metadata without marking
+mail as read or fetching bodies or attachments. `include` and `exclude` match the subject; `categories` does not
+apply. The mailbox position survives restarts. If the server changes the folder's UID validity, the plugin starts
+from the new position without replaying existing mail. Use a new alias when switching to a different mailbox.
 
 ## Tests
 

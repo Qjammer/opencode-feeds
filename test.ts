@@ -382,4 +382,18 @@ await assert.rejects(plugin.setup({ ...ctx, options: { minEvery: 60 } }), /must 
 assert.equal(parseMinEvery(undefined), "5m")
 assert.equal(parseMinEvery(" 1m "), "1m")
 assert.equal(store.size, 0)
+
+// IMAP uses its own tools, and account aliases must be configured on the server.
+const previousAccounts = process.env.OPENCODE_FEEDS_IMAP_ACCOUNTS
+delete process.env.OPENCODE_FEEDS_IMAP_ACCOUNTS
+const disposeImap = await plugin.setup(ctx)
+try {
+  await assert.rejects(call("feed_subscribe", { url: "imap://alerts" }), /http, https or file/)
+  await assert.rejects(call("imap_subscribe", { account: "unknown" }), /not configured/)
+  assert.deepEqual(await call("imap_list", {}), [])
+  assert.equal(store.size, 0)
+} finally {
+  disposeImap()
+  if (previousAccounts !== undefined) process.env.OPENCODE_FEEDS_IMAP_ACCOUNTS = previousAccounts
+}
 console.log("ok")
