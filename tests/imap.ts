@@ -3,15 +3,15 @@ import { execFileSync } from "node:child_process"
 import { setTimeout as delay } from "node:timers/promises"
 import { pathToFileURL } from "node:url"
 
-const [entry, smtpPort, imapPort] = process.argv.slice(2)
+const [entry, imapPort] = process.argv.slice(2)
 const { default: plugin } = await import(pathToFileURL(entry).href)
 process.env.OPENCODE_FEEDS_IMAP_ACCOUNTS = JSON.stringify({
   alerts: { host: "127.0.0.1", port: Number(imapPort), user: "fixture", passwordEnv: "FEEDS_TEST_PASSWORD" },
 })
 process.env.FEEDS_TEST_PASSWORD = "fixture-password"
 
-function sendMail(subject: string, expectedUnread: number) {
-  execFileSync("python3", ["tests/mail_fixture.py", smtpPort, imapPort, subject, String(expectedUnread)], { stdio: "inherit", timeout: 15_000 })
+function checkMailbox(expectedUnread: number, subject = "") {
+  execFileSync("python3", ["tests/mail_fixture.py", imapPort, String(expectedUnread), subject], { stdio: "inherit", timeout: 15_000 })
 }
 
 const store = new Map<string, any>()
@@ -32,7 +32,7 @@ const call = async (name: string, input: object, sessionID = "test") => JSON.par
 
 let dispose = await plugin.setup(ctx)
 try {
-  sendMail("Existing", 1)
+  checkMailbox(1, "Existing")
   const sub = await call("imap_subscribe", { account: "alerts" })
   assert.equal(sub.account, "alerts")
   assert.deepEqual(await call("imap_list", {}), [sub])
@@ -56,8 +56,8 @@ try {
 
   await poll()
   assert.equal(delivered.length, 0)
-  sendMail("New café alert", 2)
-  sendMail("Filtered out", 3)
+  checkMailbox(2, "New café alert")
+  checkMailbox(3, "Filtered out")
   await poll()
   assert.equal(delivered.length, 1)
   assert.match(delivered[0].text, /New café alert/)
@@ -66,10 +66,10 @@ try {
   assert.doesNotMatch(delivered[0].text, /BODY-CANARY/)
   await poll()
   assert.equal(delivered.length, 1)
-  execFileSync("python3", ["tests/mail_fixture.py", smtpPort, imapPort, "", "3"], { stdio: "inherit", timeout: 15_000 })
+  checkMailbox(3)
   await call("imap_unsubscribe", { id: sub.id })
   assert.equal(store.size, 0)
-  console.log("GreenMail integration passed: SMTP delivery, IMAPS, filtering, cursor persistence and unread flags")
+  console.log("Dovecot integration passed: IMAPS, filtering, cursor persistence and unread flags")
 } finally {
   dispose()
 }

@@ -111,8 +111,8 @@ npm test
 The tests run the plugin against a mock OpenCode context and need Node.js 22.18 or later, which runs TypeScript
 directly.
 
-CI also runs `sh tests/imap.sh`, which uses Docker, OpenSSL and Python 3 to send test mail through GreenMail
-and exercise the packed plugin over IMAPS. The test creates its own TLS certificate and removes the container on exit.
+CI also runs `sh tests/imap.sh`, which uses Docker, OpenSSL and Python 3 to seed a Dovecot mailbox and exercise
+the packed plugin over IMAPS. The test creates its own TLS certificate and removes the container on exit.
 
 ## Releases
 
