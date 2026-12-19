@@ -1,18 +1,23 @@
 {
   "name": "opencode-feeds",
   "version": "0.0.5",
-  "description": "RSS and Atom subscriptions for OpenCode sessions",
+  "description": "RSS, Atom and IMAP subscriptions for OpenCode sessions",
   "license": "GPL-3.0-or-later",
   "private": true,
   "type": "module",
   "main": "./index.ts",
   "files": [
-    "index.ts"
+    "index.ts",
+    "imap.ts"
   ],
   "engines": {
     "node": ">=22.18"
   },
   "scripts": {
     "test": "node test.ts"
-  }
+  },
+  "dependencies": {
+    "imapflow": "2.15.1"
+  },
+  "bundleDependencies": ["imapflow"]
 }
