@@ -8,7 +8,7 @@ import time
 from email.message import EmailMessage
 
 host = "127.0.0.1"
-imap_port, expected_unread, subject = sys.argv[1:]
+imap_port, expected_unread, subject, folder = sys.argv[1:]
 deadline = time.monotonic() + 10
 tls = ssl.create_default_context(cafile=os.environ["NODE_EXTRA_CA_CERTS"])
 while True:
@@ -23,14 +23,16 @@ while True:
 with client:
     client.login("fixture", "fixture-password")
     if subject:
+        if int(expected_unread) == 1:
+            assert client.create(folder)[0] == "OK"
         mail = EmailMessage()
         mail["Subject"] = subject
         mail["From"] = "Test Sender <sender@example.test>"
         mail["To"] = "fixture@example.test"
         mail["Date"] = "Sat, 19 Dec 2026 13:25:00 +0000"
         mail.set_content("BODY-CANARY-DO-NOT-DELIVER")
-        assert client.append("INBOX", None, None, mail.as_bytes())[0] == "OK"
-    assert client.select("INBOX", readonly=True)[0] == "OK"
+        assert client.append(folder, None, None, mail.as_bytes())[0] == "OK"
+    assert client.select(folder, readonly=True)[0] == "OK"
     status, ids = client.uid("search", None, "UNSEEN")
     assert status == "OK"
     assert len(ids[0].split()) == int(expected_unread), (expected_unread, ids)
