@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import type { Item } from "./index.ts"
 
 export interface MailboxCursor {
@@ -5,7 +6,7 @@ export interface MailboxCursor {
   uid: number
 }
 
-interface Account {
+export interface ImapAccount {
   host: string
   port?: number
   user: string
@@ -13,16 +14,10 @@ interface Account {
   folder?: string
 }
 
-export function imapAccounts(raw = process.env.OPENCODE_FEEDS_IMAP_ACCOUNTS) {
-  const accounts = new Map<string, Account>()
-  if (raw === undefined) return accounts
-  let value: unknown
-  try {
-    value = JSON.parse(raw)
-  } catch {
-    throw new Error("`OPENCODE_FEEDS_IMAP_ACCOUNTS` must be a JSON object.")
-  }
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("`OPENCODE_FEEDS_IMAP_ACCOUNTS` must be a JSON object.")
+export function imapAccounts(value: unknown) {
+  const accounts = new Map<string, ImapAccount>()
+  if (value === undefined) return accounts
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("`imapAccounts` must be an object.")
   for (const [name, account] of Object.entries(value)) {
     if (!/^[a-z0-9_-]+$/.test(name) || !account ||
         typeof account.host !== "string" || !account.host ||
@@ -37,10 +32,15 @@ export function imapAccounts(raw = process.env.OPENCODE_FEEDS_IMAP_ACCOUNTS) {
   return accounts
 }
 
+/** Identifies the mailbox without storing account details or password values in subscriptions. */
+export function mailboxIdentity(account: ImapAccount) {
+  return createHash("sha256").update(JSON.stringify([
+    account.host.toLowerCase(), account.port ?? 993, account.user, account.folder ?? "INBOX", account.passwordEnv,
+  ])).digest("hex")
+}
+
 /** Read envelope metadata only, leaving mailbox flags untouched. */
-export async function readMailbox(accounts: Map<string, Account>, name: string, cursor?: MailboxCursor) {
-  const account = accounts.get(name)
-  if (!account) throw new Error("This IMAP account is not configured.")
+export async function readMailbox(account: ImapAccount, cursor?: MailboxCursor) {
   const password = process.env[account.passwordEnv]
   if (!password) throw new Error("The IMAP account's password environment variable is not set.")
   const { ImapFlow } = await import("imapflow")

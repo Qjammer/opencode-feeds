@@ -75,24 +75,32 @@ With an invalid option the plugin fails to load, and OpenCode lists it as failed
 
 ## IMAP
 
-Set `OPENCODE_FEEDS_IMAP_ACCOUNTS` in the **OpenCode server's environment** to a JSON object mapping aliases to
-mailboxes. An alias can contain lowercase letters, digits, underscores and hyphens. For example:
+Define `imapAccounts` in the plugin options in your project's `opencode.jsonc`. An alias can contain lowercase
+letters, digits, underscores and hyphens. For example:
 
 ```json
 {
-  "alerts": {
-    "host": "imap.example.com",
-    "user": "alerts@example.com",
-    "passwordEnv": "FEEDS_ALERTS_IMAP_PASSWORD",
-    "folder": "INBOX"
-  }
+  "plugins": [{
+    "package": "/home/<user>/opencode-feeds",
+    "options": {
+      "imapAccounts": {
+        "alerts": {
+          "host": "imap.example.com",
+          "user": "alerts@example.com",
+          "passwordEnv": "FEEDS_ALERTS_IMAP_PASSWORD",
+          "folder": "INBOX"
+        }
+      }
+    }
+  }]
 }
 ```
 
-Supply the password separately in the environment variable named by `passwordEnv`. The default port is `993`
-(optional `port`), and the default folder is `INBOX`. The server must offer IMAP over TLS with a trusted certificate.
-Every session on this OpenCode server can subscribe to a configured alias. Use a dedicated mailbox on a trusted
-server, and remember that sender, subject and date will be stored in the subscribing session's history.
+Supply the password separately in the OpenCode server's environment variable named by `passwordEnv`. The default
+port is `993` (optional `port`), and the default folder is `INBOX`. The mail server must offer IMAP over TLS with a
+trusted certificate. Sessions can subscribe to aliases from their own location's plugin options, including any
+inherited options. Use trusted project config: it determines where the named password is sent. Sender, subject and
+date are stored in the subscribing session's history.
 
 Use `imap_subscribe` with `{ "account": "alerts", "every": "5m" }`. Use `imap_list`, `imap_update`, and
 `imap_unsubscribe` to manage the current session's subscriptions. The alias determines the folder. Existing mail
@@ -100,7 +108,10 @@ is skipped on subscribe. New mail is delivered oldest first
 in UID order, one notification per message, up to 20 per check. Checks read envelope metadata without marking
 mail as read or fetching bodies or attachments. `include` and `exclude` match the subject; `categories` does not
 apply. The mailbox position survives restarts. If the server changes the folder's UID validity, the plugin starts
-from the new position without replaying existing mail. Use a new alias when switching to a different mailbox.
+from the new position without replaying existing mail. Polling pauses while the original project location is unloaded
+or the original mailbox configuration is unavailable. Mail delivery also pauses if the session moves to another
+location. To switch an alias to a different mailbox, subscribe again; existing subscriptions will never follow the
+replacement mailbox automatically.
 
 ## Tests
 

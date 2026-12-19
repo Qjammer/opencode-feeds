@@ -383,9 +383,7 @@ assert.equal(parseMinEvery(undefined), "5m")
 assert.equal(parseMinEvery(" 1m "), "1m")
 assert.equal(store.size, 0)
 
-// IMAP uses its own tools, and account aliases must be configured on the server.
-const previousAccounts = process.env.OPENCODE_FEEDS_IMAP_ACCOUNTS
-delete process.env.OPENCODE_FEEDS_IMAP_ACCOUNTS
+// IMAP uses its own tools, and account aliases must be configured for the project.
 const disposeImap = await plugin.setup(ctx)
 try {
   await assert.rejects(call("feed_subscribe", { url: "imap://alerts" }), /http, https or file/)
@@ -394,6 +392,5 @@ try {
   assert.equal(store.size, 0)
 } finally {
   disposeImap()
-  if (previousAccounts !== undefined) process.env.OPENCODE_FEEDS_IMAP_ACCOUNTS = previousAccounts
 }
 console.log("ok")

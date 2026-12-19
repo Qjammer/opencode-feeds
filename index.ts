@@ -25,7 +25,7 @@ import { readFile, stat } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
-import { imapAccounts, readMailbox, type MailboxCursor } from "./imap.ts"
+import { imapAccounts, mailboxIdentity, readMailbox, type MailboxCursor } from "./imap.ts"
 
 /** How long a failed delivery or expiry note waits before it is tried again. */
 const RETRY_MS = 60_000
@@ -50,6 +50,7 @@ interface Feed {
   sessionID: string
   url: string
   mailCursor?: MailboxCursor
+  mailBinding?: { location: string; mailbox: string }
   /** The feed's own title. */
   feedTitle?: string
   /** The subscription's title, shown with each delivery. */
@@ -258,6 +259,21 @@ const shared = ((globalThis as any).__feedsShared ??= { ctxs: new Set<any>(), ti
   due: Map<string, number>
   /** The subscriptions whose check is running. */
   running: Set<string>
+  imapLocations?: Map<string, { ctx: any; accounts: ReturnType<typeof imapAccounts> }>
+}
+
+/** Options can vary even between directories or workspaces of one project. */
+function locationKey(projectID: string | undefined, location: { directory?: string; workspaceID?: string } | undefined) {
+  if (!projectID || !location?.directory) return undefined
+  return JSON.stringify([projectID, location.directory, location.workspaceID ?? null])
+}
+
+function activeMailbox(feed: Feed) {
+  if (!feed.mailBinding) return undefined
+  const location = shared.imapLocations?.get(feed.mailBinding.location)
+  const account = location?.accounts.get(feed.url.slice("imap://".length))
+  if (!location || !account || mailboxIdentity(account) !== feed.mailBinding.mailbox) return undefined
+  return { ctx: location.ctx, account }
 }
 
 function live() {
@@ -423,19 +439,34 @@ async function poll(ctx: any, feed: Feed, now: number) {
   await save(ctx, feed.id, changes, now)
 }
 
-async function pollMailbox(ctx: any, feed: Feed, now: number, accounts: ReturnType<typeof imapAccounts>) {
+async function pollMailbox(storageCtx: any, feed: Feed, now: number) {
+  const target = activeMailbox(feed)
+  if (!target) {
+    const reason = feed.mailBinding
+      ? "The original IMAP mailbox configuration is unavailable in this project location."
+      : "This IMAP subscription has no project location. Subscribe again using the project's IMAP configuration."
+    await save(storageCtx, feed.id, { error: reason }, now)
+    return
+  }
+  const { ctx, account } = target
   let result: Awaited<ReturnType<typeof readMailbox>>
   try {
-    result = await readMailbox(accounts, feed.url.slice("imap://".length), feed.mailCursor)
+    result = await readMailbox(account, feed.mailCursor)
   } catch (error) {
     const reason = error instanceof Error ? error.message : "IMAP check failed."
-    await save(ctx, feed.id, { error: reason }, now)
+    await save(storageCtx, feed.id, { error: reason }, now)
     return
   }
   for (const item of result.items) {
-    const current = (await ctx.storage.get(key(feed.id))) as Feed | undefined
+    const current = (await storageCtx.storage.get(key(feed.id))) as Feed | undefined
     if (!current || (current.expires && current.expires <= Date.now())) return
+    if (!activeMailbox(current)) return
     if (!wanted(current, item)) continue
+    const session = data(await ctx.session.get({ sessionID: current.sessionID }))
+    if (locationKey(session?.projectID, session?.location) !== current.mailBinding?.location) {
+      await save(storageCtx, current.id, { error: "The session is no longer in the original IMAP project location." }, now)
+      return
+    }
     try {
       await ctx.session.synthetic({
         sessionID: current.sessionID,
@@ -447,12 +478,12 @@ async function pollMailbox(ctx: any, feed: Feed, now: number, accounts: ReturnTy
         resume: true,
       })
     } catch {
-      if (await sessionExists(ctx, feed.sessionID)) await retry(ctx, feed.id, "next", Date.now())
-      else await drop(ctx, feed.id)
+      if (await sessionExists(ctx, feed.sessionID)) await retry(storageCtx, feed.id, "next", Date.now())
+      else await drop(storageCtx, feed.id)
       return
     }
   }
-  await save(ctx, feed.id, { mailCursor: result.cursor }, now)
+  if (activeMailbox(feed)) await save(storageCtx, feed.id, { mailCursor: result.cursor }, now)
 }
 
 /** Removes an expired subscription and tells its session, without waking it up. */
@@ -497,15 +528,15 @@ async function drop(ctx: any, id: string) {
 }
 
 /** Starts a check of every due subscription that isn't being checked already, then sleeps until the next one is due. */
-function tick(accounts: ReturnType<typeof imapAccounts>) {
+function tick() {
   if (shared.ctxs.size === 0) return
   const now = Date.now()
-  for (const [id, at] of shared.due) if (at <= now && !shared.running.has(id)) void check(id, now, accounts)
+  for (const [id, at] of shared.due) if (at <= now && !shared.running.has(id)) void check(id, now)
   schedule()
 }
 
 /** Polls or expires a due subscription. */
-async function check(id: string, now: number, accounts: ReturnType<typeof imapAccounts>) {
+async function check(id: string, now: number) {
   shared.running.add(id)
   try {
     const ctx = live()
@@ -513,7 +544,7 @@ async function check(id: string, now: number, accounts: ReturnType<typeof imapAc
     if (!feed) shared.due.delete(id)
     else if (feed.expires && feed.expires <= now) await expire(ctx, feed, now)
     else if (feed.next <= now) {
-      if (feed.mailCursor) await pollMailbox(ctx, feed, now, accounts)
+      if (feed.mailCursor) await pollMailbox(ctx, feed, now)
       else await poll(ctx, feed, now)
     }
     else shared.due.set(id, dueAt(feed))
@@ -581,7 +612,7 @@ function describeSubscription(feed: Feed) {
   return { ...mail, account: url.slice("imap://".length) }
 }
 
-function registerImapTools(editor: any, ctx: any, accounts: ReturnType<typeof imapAccounts>, minEvery: string, defaultEvery: string) {
+function registerImapTools(editor: any, ctx: any, location: string | undefined, accounts: ReturnType<typeof imapAccounts>, minEvery: string, defaultEvery: string) {
   const { every, title, expires } = settings(minEvery, defaultEvery)
   const properties = {
     every,
@@ -591,9 +622,10 @@ function registerImapTools(editor: any, ctx: any, accounts: ReturnType<typeof im
     exclude: { type: "string", description: "Skip mail whose subject matches this case-insensitive regular expression." },
   }
   const id = { type: "string", description: "An IMAP subscription ID (imap_...)." }
+  const belongsToLocation = (feed: Feed) => !feed.mailBinding || feed.mailBinding.location === location
   const ownSubscription = async (id: string, sessionID: string) => {
     const feed = (await ctx.storage.get(key(id))) as Feed | undefined
-    if (!feed?.mailCursor || feed.sessionID !== sessionID) throw new Error(`No IMAP subscription ${id} in this session.`)
+    if (!feed?.mailCursor || feed.sessionID !== sessionID || !belongsToLocation(feed)) throw new Error(`No IMAP subscription ${id} in this session and project location.`)
     return feed
   }
   editor.add({
@@ -604,7 +636,7 @@ function registerImapTools(editor: any, ctx: any, accounts: ReturnType<typeof im
       properties: {
         account: {
           type: "string",
-          description: accounts.size ? `Configured mailbox alias: ${[...accounts.keys()].join(", ")}.` : "Mailbox alias configured by the server administrator.",
+          description: accounts.size ? `Configured mailbox alias: ${[...accounts.keys()].join(", ")}.` : "Mailbox alias configured in this project's plugin options.",
         },
         ...properties,
       },
@@ -613,8 +645,10 @@ function registerImapTools(editor: any, ctx: any, accounts: ReturnType<typeof im
     },
     options: { codemode: false },
     async execute(input: any, context: any) {
-      const account = input.account?.trim()
-      if (!accounts.has(account)) throw new Error("This IMAP account is not configured.")
+      const alias = input.account?.trim()
+      const account = accounts.get(alias)
+      if (!account) throw new Error("This IMAP account is not configured for this project location.")
+      if (!location) throw new Error("IMAP subscriptions require an OpenCode project location.")
       const every = (input.every ?? defaultEvery).trim()
       const interval = parseEvery(every, minEvery)
       const include = input.include?.trim() || undefined
@@ -622,13 +656,14 @@ function registerImapTools(editor: any, ctx: any, accounts: ReturnType<typeof im
       if (include) parsePattern("include", include)
       if (exclude) parsePattern("exclude", exclude)
       const lifetime = input.expires?.trim() ? parseDuration(input.expires) : undefined
-      const url = `imap://${account}`
+      const url = `imap://${alias}`
       const sessionID = context.sessionID
-      const existing = (await all(ctx)).filter((feed) => feed.mailCursor && feed.sessionID === sessionID)
-      const duplicate = existing.find((feed) => feed.url === url)
+      const existing = (await all(ctx)).filter((feed) => feed.mailCursor && feed.sessionID === sessionID && feed.mailBinding?.location === location)
+      const mailbox = mailboxIdentity(account)
+      const duplicate = existing.find((feed) => feed.url === url && feed.mailBinding?.mailbox === mailbox)
       if (duplicate) throw new Error(`This session already follows this IMAP account as ${duplicate.id}.`)
       if (existing.length >= MAX_PER_SESSION) throw new Error(`This session already has ${MAX_PER_SESSION} IMAP subscriptions.`)
-      const { cursor } = await readMailbox(accounts, account)
+      const { cursor } = await readMailbox(account)
       const now = Date.now()
       const title = input.title?.trim()
       const feed: Feed = {
@@ -636,6 +671,7 @@ function registerImapTools(editor: any, ctx: any, accounts: ReturnType<typeof im
         sessionID,
         url,
         mailCursor: cursor,
+        mailBinding: { location, mailbox },
         every,
         ...(title ? { title } : {}),
         ...(include ? { include } : {}),
@@ -655,7 +691,7 @@ function registerImapTools(editor: any, ctx: any, accounts: ReturnType<typeof im
     input: { type: "object", properties: {}, additionalProperties: false },
     options: { codemode: false },
     async execute(_input: unknown, context: any) {
-      const feeds = (await all(ctx)).filter((feed) => feed.mailCursor && feed.sessionID === context.sessionID)
+      const feeds = (await all(ctx)).filter((feed) => feed.mailCursor && feed.sessionID === context.sessionID && belongsToLocation(feed))
       return json(feeds.sort((a, b) => a.created - b.created).map(describeSubscription))
     },
   })
@@ -684,7 +720,8 @@ function registerImapTools(editor: any, ctx: any, accounts: ReturnType<typeof im
 export default {
   id: "feeds",
   async setup(ctx: any) {
-    const accounts = imapAccounts()
+    const accounts = imapAccounts(ctx.options?.imapAccounts)
+    const location = locationKey(ctx.location?.project?.id, ctx.location)
     const minEvery = parseMinEvery(ctx.options?.minEvery)
     const defaultEvery = parseDuration(minEvery) > parseDuration(DEFAULT_EVERY) ? minEvery : DEFAULT_EVERY
     await ctx.tool.transform((editor: any) => {
@@ -806,7 +843,7 @@ export default {
           return json({ unsubscribed: describe(feed) })
         },
       })
-      registerImapTools(editor, ctx, accounts, minEvery, defaultEvery)
+      registerImapTools(editor, ctx, location, accounts, minEvery, defaultEvery)
     })
 
     const events = new AbortController()
@@ -825,7 +862,9 @@ export default {
 
     shared.due = new Map((await all(ctx)).map((feed) => [feed.id, dueAt(feed)]))
     shared.running ??= new Set()
-    shared.tick = () => tick(accounts)
+    shared.imapLocations ??= new Map()
+    if (location) shared.imapLocations.set(location, { ctx, accounts })
+    shared.tick = tick
     shared.ctxs.add(ctx)
     clearTimeout(shared.timer)
     shared.tick()
@@ -833,6 +872,7 @@ export default {
     return () => {
       events.abort()
       shared.ctxs.delete(ctx)
+      if (location && shared.imapLocations?.get(location)?.ctx === ctx) shared.imapLocations.delete(location)
       if (shared.ctxs.size === 0 && shared.timer) {
         clearTimeout(shared.timer)
         shared.timer = undefined
